@@ -331,3 +331,25 @@ the following:
   logging waits for the call to return; the ownership checks still enforce
   the deadline while the thread is blocked. Errors in application log
   handlers do not stop the node.
+
+## Releasing a new version
+
+1. In a pull request, change the version in `setup.py`. Use the format
+   `X.Y.Z`.
+2. Write the release notes in the description of the pull request.
+3. Merge the pull request to `master`.
+4. In GitHub Actions, start the "Release To PyPI" workflow from `master`.
+   Enter the commit in `master` that raised the version.
+
+The workflow checks that the commit raises the version over its parent commit.
+Then it tags the commit as `vX.Y.Z`, builds the package from that tag, and
+publishes it to PyPI. Last, it creates a GitHub release for the tag, with the
+description of the pull request as the release notes. If the pull request has
+no description, GitHub generates the notes.
+
+The workflow does not run the tests. Start it only for a commit that passed
+the tests.
+
+If a release fails, start the workflow again with the same commit. If the tag
+for the version already exists, it must point to that commit. The upload skips
+the files that PyPI already has.
