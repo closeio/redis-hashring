@@ -1,0 +1,169 @@
+name: Release To PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "The commit in `master` that raised the version in `setup.py`"
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check_version:
+    runs-on: ubuntu-26.04
+    outputs:
+      release_sha: ${{ steps.release_commit.outputs.release_sha }}
+      release_tag: ${{ steps.versions.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v6
+        name: Install Python
+        with:
+          python-version: "3.14"
+
+      - run: |
+          pip install packaging
+
+      - name: Find the commit to release
+        id: release_commit
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          release_sha=$(git rev-parse --verify "$REQUESTED_COMMIT^{commit}")
+          if ! git merge-base --is-ancestor "$release_sha" refs/remotes/origin/master; then
+            echo "Commit $release_sha is not in master."
+            exit 1
+          fi
+          git log -n 1 --format='Commit to release: %H %s' "$release_sha"
+          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Get the versions from the commit and from its parent
+        id: versions
+        env:
+          RELEASE_SHA: ${{ steps.release_commit.outputs.release_sha }}
+        run: |
+          package_version=$(git show "$RELEASE_SHA:setup.py" | grep -Po '^\s*version="\K[^"]+')
+          parent_version=$(git show "$RELEASE_SHA^:setup.py" | grep -Po '^\s*version="\K[^"]+')
+          echo "Version in the commit: $package_version"
+          echo "Version in its parent: $parent_version"
+          echo "package_version=$package_version" >> "$GITHUB_OUTPUT"
+          echo "parent_version=$parent_version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=v$package_version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify that the version in setup.py looks like a version string
+        env:
+          PACKAGE_VERSION: ${{ steps.versions.outputs.package_version }}
+        run: |
+          echo "$PACKAGE_VERSION" | grep -Px '[0-9]+\.[0-9]+\.[0-9]+'
+
+      - name: Verify that the commit raises the version
+        env:
+          PACKAGE_VERSION: ${{ steps.versions.outputs.package_version }}
+          PARENT_VERSION: ${{ steps.versions.outputs.parent_version }}
+        run: |
+          if ! python -c 'import sys; from packaging import version; sys.exit(0 if version.parse(sys.argv[1]) > version.parse(sys.argv[2]) else 1)' "$PACKAGE_VERSION" "$PARENT_VERSION"; then
+            echo "The commit does not raise the version in setup.py."
+            exit 1
+          fi
+
+  tag:
+    needs: check_version
+    runs-on: ubuntu-26.04
+    environment: production
+    permissions:
+      # Push the tag of the release.
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.check_version.outputs.release_sha }}
+
+      - name: Tag the commit that raised the version
+        env:
+          RELEASE_TAG: ${{ needs.check_version.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.check_version.outputs.release_sha }}
+        run: |
+          # If the tag already points to this commit, the push changes nothing
+          # and succeeds, so a failed upload can run again. If the tag points
+          # to another commit, the push fails.
+          git push origin "$RELEASE_SHA:refs/tags/$RELEASE_TAG"
+
+  build:
+    needs: [check_version, tag]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.check_version.outputs.release_tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        name: Install Python
+        with:
+          python-version: "3.14"
+
+      - run: |
+          pip install build
+
+      - name: Build the source distribution and the wheel
+        run: |
+          python -m build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  upload:
+    needs: build
+    runs-on: ubuntu-26.04
+    environment: production
+    permissions:
+      # Request the token for PyPI trusted publishing.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Upload to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          # PyPI keeps the files of a partial upload. With this option, a new
+          # run uploads only the missing files.
+          skip-existing: true
+
+  github_release:
+    needs: [check_version, upload]
+    runs-on: ubuntu-26.04
+    permissions:
+      # Create the GitHub release.
+      contents: write
+      # Read the description of the pull request for the release notes.
+      pull-requests: read
+    steps:
+      - name: Create the GitHub release with the notes from the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check_version.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.check_version.outputs.release_sha }}
+        run: |
+          notes=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_SHA/pulls" --jq 'map(select(.merged_at != null)) | first | .body // ""')
+          if [[ -n "$notes" ]]; then
+            notes_options=(--notes "$notes")
+          else
+            echo "The commit has no merged pull request with a description. GitHub generates the notes."
+            notes_options=(--generate-notes)
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" "${notes_options[@]}"
