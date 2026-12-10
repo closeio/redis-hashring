@@ -16,7 +16,7 @@ defaults:
 
 jobs:
   check_version:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       release_sha: ${{ steps.release_commit.outputs.release_sha }}
       release_tag: ${{ steps.versions.outputs.release_tag }}
